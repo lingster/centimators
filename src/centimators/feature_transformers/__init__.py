@@ -25,6 +25,12 @@ Highlights:
     * **GroupStatsTransformer** – horizontally aggregates arbitrary sets of columns
     and exposes statistics such as mean, standard deviation, skew, kurtosis,
     range and coefficient of variation.
+    * **RowFFTTransformer** – applies Fast Fourier Transform row-wise across
+    feature groups to extract spectral fingerprints (magnitude and phase).
+    * **TemporalFFTTransformer** – applies rolling FFT on era-aggregated features
+    to detect market cycles and regimes without lookahead bias.
+    * **CrossSectionalFFTTransformer** – applies FFT to sorted cross-sections
+    to analyze correlation structure between features via spectral entropy.
     * **EmbeddingTransformer** – embeds text and categorical features using DSPy's
     Embedder, supporting both hosted models and custom embedding functions.
     * **DimReducer** – reduces feature dimensionality using PCA, t-SNE, or UMAP
@@ -47,6 +53,10 @@ __all__ = [
     "GroupStatsTransformer",
     "FeatureNeutralizer",
     "CyclicalDateTransformer",
+    # FFT transformers (spectral analysis)
+    "RowFFTTransformer",
+    "TemporalFFTTransformer",
+    "CrossSectionalFFTTransformer",
     # Optional deps
     "EmbeddingTransformer",  # requires dspy
     "DimReducer",  # umap is optional within
@@ -62,6 +72,10 @@ _LAZY_IMPORTS: dict[str, str] = {
     "GroupStatsTransformer": "centimators.feature_transformers.stats",
     "FeatureNeutralizer": "centimators.feature_transformers.neutralization",
     "CyclicalDateTransformer": "centimators.feature_transformers.cyclical_date",
+    # FFT transformers
+    "RowFFTTransformer": "centimators.feature_transformers.fft",
+    "TemporalFFTTransformer": "centimators.feature_transformers.fft",
+    "CrossSectionalFFTTransformer": "centimators.feature_transformers.fft",
     # Optional deps
     "EmbeddingTransformer": "centimators.feature_transformers.embedding",
     "DimReducer": "centimators.feature_transformers.dimreduction",
