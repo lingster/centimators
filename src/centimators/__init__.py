@@ -16,9 +16,11 @@ from centimators.feature_transformers import (  # noqa: E402
     LogReturnTransformer,
     GroupStatsTransformer,
     FeatureNeutralizer,
+    CyclicalDateTransformer,
 )
 
-from centimators.config import set_keras_backend, get_keras_backend  # noqa: E402
+from centimators.config import set_keras_backend, get_keras_backend, configure_gpu  # noqa: E402
+from centimators import gpu_utils  # noqa: E402
 
 __all__ = [
     # Model Estimators (resolved lazily via __getattr__)
@@ -40,9 +42,13 @@ __all__ = [
     "DimReducer",
     "FeatureNeutralizer",
     "FeaturePenalizer",
+    "CyclicalDateTransformer",
     # Config helpers
     "set_keras_backend",
     "get_keras_backend",
+    "configure_gpu",
+    # GPU utilities
+    "gpu_utils",
 ]
 
 _LAZY_IMPORTS = {

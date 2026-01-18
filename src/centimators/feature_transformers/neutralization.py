@@ -17,6 +17,14 @@ except ImportError:
         return iterable
 
 
+from centimators.gpu_utils import (
+    get_array_module,
+    should_use_gpu,
+    to_cudf,
+    to_numpy,
+    to_pandas,
+)
+
 from ..narwhals_utils import _ensure_numpy
 from .base import _BaseFeatureTransformer, _gaussianize, _min_max_scale
 
@@ -130,9 +138,13 @@ class FeatureNeutralizer(_BaseFeatureTransformer):
         if features is None:
             features = X
 
-        # Convert to numpy for numerical operations
-        predictions = _ensure_numpy(X)
-        feature_array = _ensure_numpy(features)
+        # Convert to numpy/cupy for numerical operations (GPU if available)
+        use_gpu = should_use_gpu()
+        predictions = _ensure_numpy(X, use_gpu=use_gpu)
+        feature_array = _ensure_numpy(features, use_gpu=use_gpu)
+
+        # Get array module
+        xp = get_array_module(predictions)
 
         # Ensure predictions is 2D
         if predictions.ndim == 1:
@@ -145,9 +157,9 @@ class FeatureNeutralizer(_BaseFeatureTransformer):
                 f"predictions has {predictions.shape[1]} cols but {len(self.pred_names)} pred_names"
             )
 
-        # Convert era_series to numpy
+        # Convert era_series to numpy/cupy
         if era_series is not None:
-            eras = _ensure_numpy(era_series, allow_series=True)
+            eras = _ensure_numpy(era_series, allow_series=True, use_gpu=use_gpu)
         else:
             warnings.warn(
                 "era_series not provided. Treating all data as a single era. "
@@ -155,7 +167,11 @@ class FeatureNeutralizer(_BaseFeatureTransformer):
                 "for training data with multiple eras.",
                 UserWarning,
             )
-            eras = np.array(["X"] * len(predictions))
+            if use_gpu:
+                import cupy as cp
+                eras = cp.array(["X"] * len(predictions))
+            else:
+                eras = np.array(["X"] * len(predictions))
 
         # Process each prediction column and proportion
         if self.n_jobs == 1:
@@ -179,7 +195,11 @@ class FeatureNeutralizer(_BaseFeatureTransformer):
             results = Parallel(n_jobs=self.n_jobs)(tasks)
 
         # Stack results and convert back to dataframe with native type
-        result_array = np.column_stack(results)
+        result_array = xp.column_stack(results)
+
+        # Convert back to numpy if on GPU
+        if use_gpu:
+            result_array = to_numpy(result_array)
 
         # Create dictionary for dataframe construction (works with both pandas and polars)
         result_dict = {
@@ -198,17 +218,40 @@ class FeatureNeutralizer(_BaseFeatureTransformer):
 
     def _neutralize_by_era(
         self,
-        predictions: np.ndarray,
-        features: np.ndarray,
-        eras: np.ndarray,
+        predictions,
+        features,
+        eras,
         proportion: float,
         verbose: bool = False,
-    ) -> np.ndarray:
-        """Neutralize predictions era by era."""
-        unique_eras = np.unique(eras)
-        neutralized = np.zeros_like(predictions)
+    ):
+        """Neutralize predictions era by era.
 
-        era_iter = tqdm(unique_eras, desc=f"prop={proportion}", disable=not verbose)
+        Args:
+            predictions: Array of predictions (numpy or cupy)
+            features: Array of features (numpy or cupy)
+            eras: Array of era labels (numpy or cupy)
+            proportion: Neutralization proportion
+            verbose: Show progress bar
+
+        Returns:
+            Neutralized predictions array (same type as input)
+        """
+        xp = get_array_module(predictions)
+
+        unique_eras = xp.unique(eras)
+        neutralized = xp.zeros_like(predictions)
+
+        # Convert to CPU for iteration if needed
+        if is_cupy_available():
+            import cupy as cp
+            if isinstance(unique_eras, cp.ndarray):
+                unique_eras_iter = cp.asnumpy(unique_eras)
+            else:
+                unique_eras_iter = unique_eras
+        else:
+            unique_eras_iter = unique_eras
+
+        era_iter = tqdm(unique_eras_iter, desc=f"prop={proportion}", disable=not verbose)
         for era in era_iter:
             mask = eras == era
             era_pred = predictions[mask]
@@ -229,16 +272,19 @@ class FeatureNeutralizer(_BaseFeatureTransformer):
         """Neutralize predictions by removing linear exposure to features.
 
         Args:
-            predictions: Gaussianized predictions (1D)
-            features: Feature matrix (2D)
+            predictions: Gaussianized predictions (1D, numpy or cupy array)
+            features: Feature matrix (2D, numpy or cupy array)
             proportion: How much to neutralize [0, 1]
 
         Returns:
             Neutralized predictions, standardized to mean=0, std=1
         """
+        # Get appropriate array module (numpy or cupy)
+        xp = get_array_module(predictions)
+
         # Fit linear model: predictions = features @ coeffs
         # Use lstsq to solve: features @ coeffs = predictions
-        coeffs, _, _, _ = np.linalg.lstsq(features, predictions, rcond=None)
+        coeffs, _, _, _ = xp.linalg.lstsq(features, predictions, rcond=None)
 
         # Compute exposure: features @ coeffs
         exposure = features @ coeffs
@@ -247,4 +293,4 @@ class FeatureNeutralizer(_BaseFeatureTransformer):
         neutralized = predictions - proportion * exposure
 
         # Standardize
-        return neutralized / np.std(neutralized)
+        return neutralized / xp.std(neutralized)

@@ -1,6 +1,6 @@
 [project]
 name = "centimators"
-version = "0.3.1"
+version = "1.0.0"
 description = "essential data transformers and model estimators for ML and data science competitions"
 readme = "README.md"
 authors = [
@@ -21,6 +21,13 @@ keras-jax = [
 dspy = [
     "dspy>=2.6.24",
 ]
+gpu = [
+    "cudf-cu12>=24.12.0",
+    "cupy-cuda12x>=13.0.0",
+    "cuml-cu12>=24.12.0",
+    "rmm-cu12>=24.12.0",
+    "jax[cuda12]>=0.6.31",
+]
 all = [
     "keras>=3.9.2",
     "jax>=0.6.31",
@@ -28,6 +35,10 @@ all = [
     "dspy>=2.6.24",
     "tqdm>=4.66.0",
     "umap-learn>=0.5.9.post2",
+    "cudf-cu12>=24.12.0",
+    "cupy-cuda12x>=13.0.0",
+    "cuml-cu12>=24.12.0",
+    "rmm-cu12>=24.12.0",
 ]
 
 [build-system]

@@ -1,9 +1,13 @@
 """Dimensionality reduction transformers for feature compression."""
 
+from __future__ import annotations
+
 import narwhals as nw
 from narwhals.typing import FrameT
 from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
+
+from centimators.gpu_utils import is_cuml_available, should_use_gpu, to_cudf, to_numpy
 
 from .base import _BaseFeatureTransformer
 
@@ -90,34 +94,62 @@ class DimReducer(_BaseFeatureTransformer):
         """
         super().fit(X, y)
 
+        # Determine if GPU should be used
+        use_gpu = should_use_gpu() and is_cuml_available()
+
         # Initialize the appropriate reducer
         if self.method == "pca":
-            self._reducer = PCA(n_components=self.n_components, **self.reducer_kwargs)
+            if use_gpu:
+                from cuml.decomposition import PCA as cuPCA
+                self._reducer = cuPCA(n_components=self.n_components, **self.reducer_kwargs)
+            else:
+                self._reducer = PCA(n_components=self.n_components, **self.reducer_kwargs)
         elif self.method == "tsne":
-            self._reducer = TSNE(n_components=self.n_components, **self.reducer_kwargs)
+            if use_gpu:
+                from cuml.manifold import TSNE as cuTSNE
+                self._reducer = cuTSNE(n_components=self.n_components, **self.reducer_kwargs)
+            else:
+                self._reducer = TSNE(n_components=self.n_components, **self.reducer_kwargs)
         elif self.method == "umap":
-            try:
-                import umap
-            except ImportError as e:
-                raise ImportError(
-                    "DimReducer with method='umap' requires umap-learn. Install with:\n"
-                    "  uv add 'centimators[all]'\n"
-                    "or:\n"
-                    "  pip install 'centimators[all]'"
-                ) from e
-            self._reducer = umap.UMAP(
-                n_components=self.n_components, **self.reducer_kwargs
-            )
+            if use_gpu:
+                try:
+                    from cuml.manifold import UMAP as cuUMAP
+                    self._reducer = cuUMAP(n_components=self.n_components, **self.reducer_kwargs)
+                except ImportError as e:
+                    raise ImportError(
+                        "DimReducer with method='umap' on GPU requires cuML. Install with:\n"
+                        "  pip install centimators[gpu]"
+                    ) from e
+            else:
+                try:
+                    import umap
+                except ImportError as e:
+                    raise ImportError(
+                        "DimReducer with method='umap' requires umap-learn. Install with:\n"
+                        "  uv add 'centimators[all]'\n"
+                        "or:\n"
+                        "  pip install 'centimators[all]'"
+                    ) from e
+                self._reducer = umap.UMAP(
+                    n_components=self.n_components, **self.reducer_kwargs
+                )
 
         # Fit the reducer on the selected features
         X_native = nw.from_native(X)
         X_subset = X_native.select(self.feature_names)
-        X_numpy = X_subset.to_numpy()
+
+        if use_gpu:
+            # Convert to cuDF for GPU
+            X_cudf = to_cudf(X_subset, warn=False)
+            X_data = X_cudf
+        else:
+            X_data = X_subset.to_numpy()
 
         # For t-SNE, we skip fit since it doesn't support separate fit/transform
         if self.method != "tsne":
-            self._reducer.fit(X_numpy)
+            self._reducer.fit(X_data)
 
+        self._use_gpu = use_gpu
         return self
 
     @nw.narwhalify(allow_series=True)
@@ -135,16 +167,36 @@ class DimReducer(_BaseFeatureTransformer):
         if self._reducer is None:
             raise ValueError("Transformer not fitted. Call fit() first.")
 
-        # Extract features and convert to numpy
+        # Extract features
         X_subset = X.select(self.feature_names)
-        X_numpy = X_subset.to_numpy()
 
-        # Apply dimensionality reduction
-        # Note: t-SNE doesn't support transform(), so we use fit_transform
-        if self.method == "tsne":
-            X_reduced = self._reducer.fit_transform(X_numpy)
+        if self._use_gpu:
+            # Convert to cuDF for GPU
+            X_cudf = to_cudf(X_subset, warn=False)
+
+            # Apply dimensionality reduction
+            if self.method == "tsne":
+                X_reduced = self._reducer.fit_transform(X_cudf)
+            else:
+                X_reduced = self._reducer.transform(X_cudf)
+
+            # cuML returns cuDF DataFrame, extract values as cupy array
+            if hasattr(X_reduced, 'values'):
+                X_reduced = X_reduced.values
+
+            # Convert back to numpy for output
+            import cupy as cp
+            if isinstance(X_reduced, cp.ndarray):
+                X_reduced = cp.asnumpy(X_reduced)
         else:
-            X_reduced = self._reducer.transform(X_numpy)
+            # CPU path
+            X_numpy = X_subset.to_numpy()
+
+            # Apply dimensionality reduction
+            if self.method == "tsne":
+                X_reduced = self._reducer.fit_transform(X_numpy)
+            else:
+                X_reduced = self._reducer.transform(X_numpy)
 
         # Create output column names
         output_cols = {f"dim_{i}": X_reduced[:, i] for i in range(self.n_components)}

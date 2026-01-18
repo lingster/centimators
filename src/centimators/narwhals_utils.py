@@ -1,30 +1,79 @@
 """Narwhals utilities for centimators.
 
 This module contains utilities for working with narwhals data structures:
-- Data conversion utilities (DataFrame/Series -> numpy)
+- Data conversion utilities (DataFrame/Series -> numpy/cupy)
 - Horizontal (row-wise) statistical operations using narwhals expressions
+- GPU-accelerated versions for cuDF DataFrames
 """
+
+from __future__ import annotations
 
 import narwhals as nw
 import numpy
 
+from centimators.gpu_utils import (
+    get_array_module,
+    is_cudf_available,
+    is_cupy_available,
+    should_use_gpu,
+)
 
-def _ensure_numpy(data, allow_series: bool = False):
-    """Convert data to numpy array, handling both numpy arrays and dataframes.
+
+def _ensure_numpy(data, allow_series: bool = False, use_gpu: bool = True):
+    """Convert data to numpy/cupy array, handling both arrays and dataframes.
 
     Args:
-        data: Input data (numpy array, dataframe, or series)
+        data: Input data (numpy/cupy array, dataframe, or series)
         allow_series: Whether to allow series inputs
+        use_gpu: Whether to use GPU (cupy) if available
 
     Returns:
-        numpy.ndarray: Data converted to numpy array
+        numpy.ndarray or cupy.ndarray: Data converted to array
     """
+    # Check if already numpy
     if isinstance(data, numpy.ndarray):
+        if use_gpu and should_use_gpu():
+            import cupy as cp
+
+            return cp.asarray(data)
         return data
+
+    # Check if already cupy
+    if is_cupy_available():
+        import cupy as cp
+
+        if isinstance(data, cp.ndarray):
+            if not use_gpu:
+                return cp.asnumpy(data)
+            return data
+
+    # Handle cuDF DataFrame/Series
+    if is_cudf_available():
+        import cudf
+
+        if isinstance(data, (cudf.DataFrame, cudf.Series)):
+            array = data.values  # Returns cupy array
+            if not use_gpu:
+                import cupy as cp
+
+                return cp.asnumpy(array)
+            return array
+
+    # Handle narwhals
     try:
-        return nw.from_native(data, allow_series=allow_series).to_numpy()
+        np_array = nw.from_native(data, allow_series=allow_series).to_numpy()
+        if use_gpu and should_use_gpu():
+            import cupy as cp
+
+            return cp.asarray(np_array)
+        return np_array
     except Exception:
-        return numpy.asarray(data)
+        array = numpy.asarray(data)
+        if use_gpu and should_use_gpu():
+            import cupy as cp
+
+            return cp.asarray(array)
+        return array
 
 
 # Horizontal statistics using narwhals expressions
@@ -210,6 +259,230 @@ def coefficient_of_variation_horizontal(*exprs: nw.Expr, ddof: int = 1) -> nw.Ex
     # 0/0 -> NaN
     # std/mean
     return std_expr / mean_expr
+
+
+# GPU-accelerated horizontal statistics for cuDF DataFrames
+def var_horizontal_gpu(df, columns: list[str] | None = None, ddof: int = 1):
+    """Compute variance horizontally (row-wise) using GPU acceleration.
+
+    Args:
+        df: cuDF DataFrame or pandas DataFrame (will be converted to cuDF if GPU available)
+        columns: List of column names to compute variance over. If None, uses all columns.
+        ddof: Delta Degrees of Freedom.
+
+    Returns:
+        cupy array or numpy array with row-wise variances.
+    """
+    if columns is None:
+        columns = list(df.columns)
+
+    if should_use_gpu() and is_cudf_available():
+        import cudf
+        import cupy as cp
+
+        if not isinstance(df, cudf.DataFrame):
+            df = cudf.from_pandas(df)
+
+        values = df[columns].values  # cupy array (n_rows, n_cols)
+        n = len(columns)
+
+        if n <= ddof:
+            return cp.full(len(df), cp.nan)
+
+        mean = cp.mean(values, axis=1, keepdims=True)
+        var = cp.sum((values - mean) ** 2, axis=1) / (n - ddof)
+        return var
+    else:
+        # CPU fallback
+        values = df[columns].values
+        n = len(columns)
+
+        if n <= ddof:
+            return numpy.full(len(df), numpy.nan)
+
+        mean = numpy.mean(values, axis=1, keepdims=True)
+        var = numpy.sum((values - mean) ** 2, axis=1) / (n - ddof)
+        return var
+
+
+def std_horizontal_gpu(df, columns: list[str] | None = None, ddof: int = 1):
+    """Compute standard deviation horizontally (row-wise) using GPU acceleration.
+
+    Args:
+        df: cuDF DataFrame or pandas DataFrame
+        columns: List of column names. If None, uses all columns.
+        ddof: Delta Degrees of Freedom.
+
+    Returns:
+        cupy array or numpy array with row-wise standard deviations.
+    """
+    var = var_horizontal_gpu(df, columns, ddof)
+    xp = get_array_module(var)
+    return xp.sqrt(var)
+
+
+def skew_horizontal_gpu(df, columns: list[str] | None = None):
+    """Compute skewness horizontally (row-wise) using GPU acceleration.
+
+    Args:
+        df: cuDF DataFrame or pandas DataFrame
+        columns: List of column names. If None, uses all columns.
+
+    Returns:
+        cupy array or numpy array with row-wise skewness.
+    """
+    if columns is None:
+        columns = list(df.columns)
+
+    n = len(columns)
+    if n < 3:
+        xp = get_array_module(df[columns].values if hasattr(df[columns], "values") else numpy.array([]))
+        return xp.full(len(df), xp.nan)
+
+    if should_use_gpu() and is_cudf_available():
+        import cudf
+        import cupy as cp
+
+        if not isinstance(df, cudf.DataFrame):
+            df = cudf.from_pandas(df)
+
+        values = df[columns].values
+        mean = cp.mean(values, axis=1, keepdims=True)
+        std = cp.std(values, axis=1, ddof=1, keepdims=True)
+
+        # Avoid division by zero
+        std = cp.where(std == 0, cp.nan, std)
+
+        standardized = (values - mean) / std
+        skew = cp.sum(standardized**3, axis=1) * (n / ((n - 1) * (n - 2)))
+        return skew
+    else:
+        # CPU fallback
+        values = df[columns].values
+        mean = numpy.mean(values, axis=1, keepdims=True)
+        std = numpy.std(values, axis=1, ddof=1, keepdims=True)
+
+        std = numpy.where(std == 0, numpy.nan, std)
+
+        standardized = (values - mean) / std
+        skew = numpy.sum(standardized**3, axis=1) * (n / ((n - 1) * (n - 2)))
+        return skew
+
+
+def kurtosis_horizontal_gpu(df, columns: list[str] | None = None):
+    """Compute excess kurtosis horizontally (row-wise) using GPU acceleration.
+
+    Args:
+        df: cuDF DataFrame or pandas DataFrame
+        columns: List of column names. If None, uses all columns.
+
+    Returns:
+        cupy array or numpy array with row-wise excess kurtosis.
+    """
+    if columns is None:
+        columns = list(df.columns)
+
+    n = len(columns)
+    if n < 4:
+        xp = get_array_module(df[columns].values if hasattr(df[columns], "values") else numpy.array([]))
+        return xp.full(len(df), xp.nan)
+
+    if should_use_gpu() and is_cudf_available():
+        import cudf
+        import cupy as cp
+
+        if not isinstance(df, cudf.DataFrame):
+            df = cudf.from_pandas(df)
+
+        values = df[columns].values
+        mean = cp.mean(values, axis=1, keepdims=True)
+        std = cp.std(values, axis=1, ddof=1, keepdims=True)
+
+        std = cp.where(std == 0, cp.nan, std)
+
+        standardized = (values - mean) / std
+        term1_coeff = (n * (n + 1)) / ((n - 1) * (n - 2) * (n - 3))
+        term2 = (3 * (n - 1) ** 2) / ((n - 2) * (n - 3))
+
+        kurt = cp.sum(standardized**4, axis=1) * term1_coeff - term2
+        return kurt
+    else:
+        # CPU fallback
+        values = df[columns].values
+        mean = numpy.mean(values, axis=1, keepdims=True)
+        std = numpy.std(values, axis=1, ddof=1, keepdims=True)
+
+        std = numpy.where(std == 0, numpy.nan, std)
+
+        standardized = (values - mean) / std
+        term1_coeff = (n * (n + 1)) / ((n - 1) * (n - 2) * (n - 3))
+        term2 = (3 * (n - 1) ** 2) / ((n - 2) * (n - 3))
+
+        kurt = numpy.sum(standardized**4, axis=1) * term1_coeff - term2
+        return kurt
+
+
+def range_horizontal_gpu(df, columns: list[str] | None = None):
+    """Compute range (max - min) horizontally (row-wise) using GPU acceleration.
+
+    Args:
+        df: cuDF DataFrame or pandas DataFrame
+        columns: List of column names. If None, uses all columns.
+
+    Returns:
+        cupy array or numpy array with row-wise ranges.
+    """
+    if columns is None:
+        columns = list(df.columns)
+
+    if should_use_gpu() and is_cudf_available():
+        import cudf
+        import cupy as cp
+
+        if not isinstance(df, cudf.DataFrame):
+            df = cudf.from_pandas(df)
+
+        values = df[columns].values
+        return cp.max(values, axis=1) - cp.min(values, axis=1)
+    else:
+        # CPU fallback
+        values = df[columns].values
+        return numpy.max(values, axis=1) - numpy.min(values, axis=1)
+
+
+def coefficient_of_variation_horizontal_gpu(
+    df, columns: list[str] | None = None, ddof: int = 1
+):
+    """Compute coefficient of variation horizontally (row-wise) using GPU acceleration.
+
+    Args:
+        df: cuDF DataFrame or pandas DataFrame
+        columns: List of column names. If None, uses all columns.
+        ddof: Delta Degrees of Freedom.
+
+    Returns:
+        cupy array or numpy array with row-wise CV.
+    """
+    if columns is None:
+        columns = list(df.columns)
+
+    if should_use_gpu() and is_cudf_available():
+        import cudf
+        import cupy as cp
+
+        if not isinstance(df, cudf.DataFrame):
+            df = cudf.from_pandas(df)
+
+        values = df[columns].values
+        mean = cp.mean(values, axis=1)
+        std = cp.std(values, axis=1, ddof=ddof)
+        return std / mean
+    else:
+        # CPU fallback
+        values = df[columns].values
+        mean = numpy.mean(values, axis=1)
+        std = numpy.std(values, axis=1, ddof=ddof)
+        return std / mean
 
 
 # Example usage:

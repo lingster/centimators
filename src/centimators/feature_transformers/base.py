@@ -1,25 +1,51 @@
 """Base classes and utilities for feature transformers."""
 
+from __future__ import annotations
+
 import narwhals as nw
 import numpy as np
 from narwhals.typing import FrameT, IntoSeries
 from scipy import stats
 from sklearn.base import BaseEstimator, TransformerMixin
 
+from centimators.gpu_utils import get_array_module, is_cupy_available
+
 
 def _gaussianize(values: np.ndarray) -> np.ndarray:
-    """Gaussianize values via rank -> normalize -> inverse normal CDF."""
+    """Gaussianize values via rank -> normalize -> inverse normal CDF.
+
+    Supports both numpy and cupy arrays.
+    """
+    xp = get_array_module(values)
+
+    # Check if cupy array
+    if is_cupy_available():
+        import cupy as cp
+        if isinstance(values, cp.ndarray):
+            # Use scipy on CPU for now (cupy doesn't have rankdata/ppf)
+            values_cpu = cp.asnumpy(values)
+            ranks = stats.rankdata(values_cpu, method="ordinal")
+            normalized = (ranks - 0.5) / len(values_cpu)
+            result = stats.norm.ppf(normalized)
+            return cp.asarray(result)
+
+    # CPU path
     ranks = stats.rankdata(values, method="ordinal")
     normalized = (ranks - 0.5) / len(values)
     return stats.norm.ppf(normalized)
 
 
 def _min_max_scale(values: np.ndarray) -> np.ndarray:
-    """Scale values to [0, 1]."""
-    min_val = np.min(values)
-    max_val = np.max(values)
+    """Scale values to [0, 1].
+
+    Supports both numpy and cupy arrays.
+    """
+    xp = get_array_module(values)
+
+    min_val = xp.min(values)
+    max_val = xp.max(values)
     if max_val - min_val < 1e-10:
-        return np.full_like(values, 0.5)
+        return xp.full_like(values, 0.5)
     return (values - min_val) / (max_val - min_val)
 
 

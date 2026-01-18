@@ -1,8 +1,12 @@
 """Cyclical date feature transformer for temporal pattern encoding."""
 
+from __future__ import annotations
+
 import narwhals as nw
 import numpy as np
 from narwhals.typing import FrameT, IntoSeries
+
+from centimators.gpu_utils import get_array_module, should_use_gpu, to_numpy
 
 from .base import _BaseFeatureTransformer
 
@@ -147,14 +151,17 @@ class CyclicalDateTransformer(_BaseFeatureTransformer):
         temp_native = nw.to_native(temp_df)
         result_columns = []
 
+        # Determine if GPU should be used
+        use_gpu = should_use_gpu()
+
         for component in self.components:
             period = self.COMPONENT_PERIODS[component]
             col_name = date_components[component]
 
-            # Get the values as numpy array
+            # Get the values as array
             values = nw.to_native(temp_df[col_name])
 
-            # Convert to numpy if needed
+            # Convert to numpy/cupy array
             if hasattr(values, 'to_numpy'):
                 values = values.to_numpy()
             elif hasattr(values, 'values'):
@@ -162,12 +169,27 @@ class CyclicalDateTransformer(_BaseFeatureTransformer):
             else:
                 values = np.array(values)
 
-            # Apply cyclical encoding: 2 * π * value / period
-            angle = 2 * np.pi * values / period
-
-            # Calculate sin and cos
-            sin_values = np.sin(angle)
-            cos_values = np.cos(angle)
+            # Use GPU if available
+            if use_gpu:
+                import cupy as cp
+                xp = cp
+                # Convert to cupy
+                values_gpu = cp.asarray(values)
+                # Apply cyclical encoding: 2 * π * value / period
+                angle = 2 * xp.pi * values_gpu / period
+                # Calculate sin and cos
+                sin_values_gpu = xp.sin(angle)
+                cos_values_gpu = xp.cos(angle)
+                # Convert back to numpy
+                sin_values = cp.asnumpy(sin_values_gpu)
+                cos_values = cp.asnumpy(cos_values_gpu)
+            else:
+                xp = np
+                # Apply cyclical encoding: 2 * π * value / period
+                angle = 2 * xp.pi * values / period
+                # Calculate sin and cos
+                sin_values = xp.sin(angle)
+                cos_values = xp.cos(angle)
 
             # Add columns to native dataframe
             sin_col_name = f"{self.prefix}{component}_sin"
