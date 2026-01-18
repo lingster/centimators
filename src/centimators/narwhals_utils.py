@@ -23,7 +23,7 @@ def _ensure_numpy(data, allow_series: bool = False, use_gpu: bool = True):
     """Convert data to numpy/cupy array, handling both arrays and dataframes.
 
     Args:
-        data: Input data (numpy/cupy array, dataframe, or series)
+        data: Input data (numpy/cupy array, dataframe, series, or PyTorch tensor)
         allow_series: Whether to allow series inputs
         use_gpu: Whether to use GPU (cupy) if available
 
@@ -46,6 +46,29 @@ def _ensure_numpy(data, allow_series: bool = False, use_gpu: bool = True):
             if not use_gpu:
                 return cp.asnumpy(data)
             return data
+
+    # Handle PyTorch tensors (must check before narwhals to handle CUDA tensors)
+    try:
+        import torch
+        if isinstance(data, torch.Tensor):
+            if data.is_cuda:
+                # Handle CUDA tensor
+                if use_gpu and is_cupy_available():
+                    import cupy as cp
+                    # Convert CUDA tensor to cupy using DLPack (zero-copy)
+                    return cp.from_dlpack(data.detach())
+                else:
+                    # Convert CUDA tensor to CPU numpy
+                    return data.cpu().detach().numpy()
+            else:
+                # Handle CPU tensor
+                cpu_array = data.detach().numpy()
+                if use_gpu and should_use_gpu():
+                    import cupy as cp
+                    return cp.asarray(cpu_array)
+                return cpu_array
+    except ImportError:
+        pass  # PyTorch not available
 
     # Handle cuDF DataFrame/Series
     if is_cudf_available():
